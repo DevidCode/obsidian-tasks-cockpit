@@ -1,5 +1,6 @@
 import {
 	App,
+	Component,
 	debounce,
 	MarkdownRenderChild,
 	MarkdownRenderer,
@@ -36,9 +37,25 @@ interface CockpitTask {
 	diff: number | null;
 }
 
-const TAG_RE = /#[A-Za-z0-9_\/\-À-ÿ]+/g;
+// Accès (typé) à l'API publique du plugin Tasks, si présent.
+interface TasksApi {
+	executeToggleTaskDoneCommand?: (line: string, path: string) => string;
+}
+
+const TAG_RE = /#[A-Za-z0-9_/\-À-ÿ]+/g;
 const DUE_RE = /📅\s*(\d{4}-\d{2}-\d{2})/;
 const ID_RE = /🆔\s*(\S+)/u;
+
+function getTasksApi(app: App): TasksApi | undefined {
+	const host = app as unknown as {
+		plugins?: { plugins?: Record<string, { apiV1?: TasksApi }> };
+	};
+	return host.plugins?.plugins?.["obsidian-tasks-plugin"]?.apiV1;
+}
+
+function errMsg(e: unknown): string {
+	return e instanceof Error ? e.message : String(e);
+}
 
 // ── Plugin ───────────────────────────────────────────────────────────────────
 export default class CockpitPlugin extends Plugin {
@@ -46,6 +63,7 @@ export default class CockpitPlugin extends Plugin {
 	order: string[] = []; // ordre manuel = liste d'IDs
 	private pendingIdWrites: { file: TFile; line: number; id: string }[] = [];
 	private activeBlocks = new Set<HTMLElement>();
+	private renderComps = new Map<HTMLElement, Component>();
 	private lastRenderDay = "";
 	private selfWriteAt = 0;
 	private debouncedRefresh = debounce(() => this.refreshAll(), 700, false);
@@ -55,7 +73,7 @@ export default class CockpitPlugin extends Plugin {
 
 		this.registerMarkdownCodeBlockProcessor("cockpit", async (_source, el, ctx) => {
 			this.activeBlocks.add(el);
-			ctx.addChild(new CockpitBlock(el, () => this.activeBlocks.delete(el)));
+			ctx.addChild(new CockpitBlock(el, () => this.disposeBlock(el)));
 			await this.renderInto(el);
 		});
 
@@ -66,8 +84,16 @@ export default class CockpitPlugin extends Plugin {
 				this.debouncedRefresh();
 			})
 		);
-		this.registerEvent(this.app.vault.on("delete", () => this.debouncedRefresh()));
-		this.registerEvent(this.app.vault.on("rename", () => this.debouncedRefresh()));
+		this.registerEvent(
+			this.app.vault.on("delete", () => {
+				this.debouncedRefresh();
+			})
+		);
+		this.registerEvent(
+			this.app.vault.on("rename", () => {
+				this.debouncedRefresh();
+			})
+		);
 
 		// Changement de jour → recalcul des horizons (en cours / prochainement / plus tard).
 		this.registerInterval(
@@ -79,7 +105,17 @@ export default class CockpitPlugin extends Plugin {
 		this.addSettingTab(new CockpitSettingTab(this.app, this));
 	}
 
-	onunload() {}
+	onunload() {
+		for (const comp of this.renderComps.values()) comp.unload();
+		this.renderComps.clear();
+	}
+
+	private disposeBlock(el: HTMLElement) {
+		this.activeBlocks.delete(el);
+		const comp = this.renderComps.get(el);
+		if (comp) comp.unload();
+		this.renderComps.delete(el);
+	}
 
 	private todayStr(): string {
 		const d = new Date();
@@ -87,14 +123,14 @@ export default class CockpitPlugin extends Plugin {
 	}
 
 	private refreshAll() {
-		for (const el of this.activeBlocks) this.renderInto(el);
+		for (const el of this.activeBlocks) void this.renderInto(el);
 	}
 
 	async loadState() {
-		const d = (await this.loadData()) ?? {};
+		const d = ((await this.loadData()) ?? {}) as Partial<CockpitSettings> & { order?: unknown };
 		const { order, ...rest } = d;
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, rest);
-		this.order = Array.isArray(order) ? order : [];
+		this.order = Array.isArray(order) ? (order as string[]) : [];
 	}
 
 	async saveState() {
@@ -154,7 +190,6 @@ export default class CockpitPlugin extends Plugin {
 					diff = Math.round((d.getTime() - today.getTime()) / 86400000);
 				}
 
-				// ID stable (Option A) : réutilise 🆔 existant, sinon en génère un et le pose.
 				const idM = raw.match(ID_RE);
 				let id: string;
 				if (idM) {
@@ -226,7 +261,7 @@ export default class CockpitPlugin extends Plugin {
 			const ia = idx.has(a.id) ? (idx.get(a.id) as number) : -1;
 			const ib = idx.has(b.id) ? (idx.get(b.id) as number) : -1;
 			if (ia === -1 && ib === -1) return (a.diff ?? 9e9) - (b.diff ?? 9e9);
-			if (ia === -1) return -1; // nouvelle → en tête
+			if (ia === -1) return -1;
 			if (ib === -1) return 1;
 			return ia - ib;
 		});
@@ -234,6 +269,12 @@ export default class CockpitPlugin extends Plugin {
 
 	// ── Rendu ───────────────────────────────────────────────────────────────────
 	async renderInto(el: HTMLElement) {
+		const prev = this.renderComps.get(el);
+		if (prev) prev.unload();
+		const comp = new Component();
+		comp.load();
+		this.renderComps.set(el, comp);
+
 		el.empty();
 		const root = el.createDiv({ cls: "cockpit" });
 
@@ -255,18 +296,17 @@ export default class CockpitPlugin extends Plugin {
 			}
 
 			body.empty();
-			const rerender = () => this.renderInto(el);
+			const rerender = () => {
+				void this.renderInto(el);
+			};
 			const cat = this.categorize(tasks);
-			await this.renderSection(body, "🔴 En cours", this.sortByOrder(cat.enCours), rerender);
-			await this.renderSection(body, "🟡 Prochainement", this.sortByOrder(cat.prochain), rerender);
-			await this.renderSection(body, "🟢 Plus tard", this.sortByOrder(cat.plusTard), rerender);
+			await this.renderSection(body, "🔴 En cours", this.sortByOrder(cat.enCours), rerender, comp);
+			await this.renderSection(body, "🟡 Prochainement", this.sortByOrder(cat.prochain), rerender, comp);
+			await this.renderSection(body, "🟢 Plus tard", this.sortByOrder(cat.plusTard), rerender, comp);
 			this.lastRenderDay = this.todayStr();
 		} catch (e) {
 			body.empty();
-			body.createDiv({
-				cls: "cockpit-error",
-				text: "⚠️ Erreur : " + ((e && (e as Error).message) || String(e)),
-			});
+			body.createDiv({ cls: "cockpit-error", text: "⚠️ Erreur : " + errMsg(e) });
 			console.error("Task Cockpit — rendu échoué :", e);
 		}
 	}
@@ -275,7 +315,8 @@ export default class CockpitPlugin extends Plugin {
 		root: HTMLElement,
 		title: string,
 		tasks: CockpitTask[],
-		rerender: () => void
+		rerender: () => void,
+		comp: Component
 	) {
 		const sec = root.createDiv({ cls: "cockpit-section" });
 		sec.createDiv({ cls: "cockpit-section-title", text: `${title} (${tasks.length})` });
@@ -301,7 +342,7 @@ export default class CockpitPlugin extends Plugin {
 			});
 
 			const txt = li.createSpan({ cls: "cockpit-text" });
-			await MarkdownRenderer.render(this.app, this.cleanText(t.raw) || "(tâche)", txt, t.file.path, this);
+			await MarkdownRenderer.render(this.app, this.cleanText(t.raw) || "(tâche)", txt, t.file.path, comp);
 
 			if (/🔁/.test(t.raw)) li.createSpan({ cls: "cockpit-recur", text: "🔁" });
 			li.createSpan({ cls: "cockpit-due", text: this.dueLabel(t.diff) });
@@ -311,12 +352,13 @@ export default class CockpitPlugin extends Plugin {
 			this.onClickLP(src, () => this.openTask(t));
 		}
 
-		// Glisser-déposer via la poignée ; l'ordre se réordonne DANS la section.
 		Sortable.create(ul, {
 			handle: ".cockpit-grip",
 			animation: 150,
 			ghostClass: "cockpit-ghost",
-			onEnd: () => this.persistOrder(root),
+			onEnd: () => {
+				void this.persistOrder(root);
+			},
 		});
 	}
 
@@ -338,7 +380,7 @@ export default class CockpitPlugin extends Plugin {
 		s = s.replace(/[📅⏳🛫➕✅]\s*\d{4}-\d{2}-\d{2}/gu, ""); // dates Tasks
 		s = s.replace(/[🔺⏫🔼🔽⏬]/gu, ""); // priorité
 		s = s.replace(/🆔\s*\S+/gu, "").replace(/⛔\s*\S+/gu, ""); // id / dépendances
-		s = s.replace(/#[A-Za-z0-9_\/\-À-ÿ]+/g, ""); // tags
+		s = s.replace(/#[A-Za-z0-9_/\-À-ÿ]+/g, ""); // tags
 		s = s.replace(/\s{2,}/g, " ").trim();
 		return s;
 	}
@@ -351,12 +393,12 @@ export default class CockpitPlugin extends Plugin {
 	}
 
 	private openTask(t: CockpitTask) {
-		this.app.workspace.getLeaf(false).openFile(t.file, { eState: { line: t.line } });
+		void this.app.workspace.getLeaf(false).openFile(t.file, { eState: { line: t.line } });
 	}
 
 	/** Rend un élément cliquable de façon fiable DANS un bloc de code en Live Preview :
 	 *  on neutralise le mousedown (sinon CodeMirror place le curseur et re-rend le bloc). */
-	private onClickLP(el: HTMLElement, handler: (e: MouseEvent) => void) {
+	private onClickLP(el: HTMLElement, handler: (e: MouseEvent) => unknown) {
 		el.addEventListener("mousedown", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
@@ -364,16 +406,15 @@ export default class CockpitPlugin extends Plugin {
 		el.addEventListener("click", (e) => {
 			e.preventDefault();
 			e.stopPropagation();
-			handler(e);
+			void handler(e);
 		});
 	}
 
 	/** Coche la tâche dans sa note source. Récurrence gérée par le plugin Tasks (occurrence suivante). */
 	private async completeTask(t: CockpitTask) {
-		const tasksApi = (this.app as any).plugins?.plugins?.["obsidian-tasks-plugin"]?.apiV1;
+		const tasksApi = getTasksApi(this.app);
 		await this.app.vault.process(t.file, (data) => {
 			const lines = data.split("\n");
-			// Retrouve la ligne par son 🆔 (robuste si les lignes ont bougé), sinon par le n° de ligne.
 			let idx = t.line;
 			if (lines[idx] === undefined || !lines[idx].includes(t.id)) {
 				idx = lines.findIndex((l) => l.includes(t.id));
@@ -381,9 +422,9 @@ export default class CockpitPlugin extends Plugin {
 			if (idx < 0 || lines[idx] === undefined) return data;
 
 			const orig = lines[idx];
-			if (tasksApi && typeof tasksApi.executeToggleTaskDoneCommand === "function") {
+			if (tasksApi?.executeToggleTaskDoneCommand) {
 				try {
-					const toggled: string = tasksApi.executeToggleTaskDoneCommand(orig, t.file.path);
+					const toggled = tasksApi.executeToggleTaskDoneCommand(orig, t.file.path);
 					lines.splice(idx, 1, ...toggled.split("\n"));
 				} catch (e) {
 					console.error("Task Cockpit — bascule via Tasks échouée, fallback simple :", e);
@@ -395,16 +436,6 @@ export default class CockpitPlugin extends Plugin {
 			return lines.join("\n");
 		});
 		this.selfWriteAt = Date.now();
-	}
-}
-
-// Cycle de vie d'un bloc ```cockpit``` (pour se désinscrire du registre à sa destruction).
-class CockpitBlock extends MarkdownRenderChild {
-	constructor(containerEl: HTMLElement, private onUnloadCb: () => void) {
-		super(containerEl);
-	}
-	onunload() {
-		this.onUnloadCb();
 	}
 }
 
@@ -420,7 +451,8 @@ class CockpitSettingTab extends PluginSettingTab {
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
-		containerEl.createEl("h2", { text: "Tasks Cockpit — réglages" });
+
+		new Setting(containerEl).setName("Tasks Cockpit").setHeading();
 
 		new Setting(containerEl)
 			.setName("Tags à agréger")
@@ -466,5 +498,15 @@ class CockpitSettingTab extends PluginSettingTab {
 					await this.plugin.saveState();
 				})
 			);
+	}
+}
+
+// Cycle de vie d'un bloc ```cockpit``` (pour se désinscrire à sa destruction).
+class CockpitBlock extends MarkdownRenderChild {
+	constructor(containerEl: HTMLElement, private onUnloadCb: () => void) {
+		super(containerEl);
+	}
+	onunload() {
+		this.onUnloadCb();
 	}
 }
