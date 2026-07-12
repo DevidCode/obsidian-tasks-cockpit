@@ -452,8 +452,6 @@ class CockpitSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 		containerEl.empty();
 
-		new Setting(containerEl).setName("Tasks Cockpit").setHeading();
-
 		new Setting(containerEl)
 			.setName("Tags à agréger")
 			.setDesc(
