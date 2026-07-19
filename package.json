@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-tasks-cockpit",
-	"version": "1.0.2",
+	"version": "1.1.0",
 	"description": "A single, hand-orderable list of your vault tasks grouped by due date. Auto-aggregated, drag to reorder, auto-refreshed.",
 	"main": "main.js",
 	"scripts": {

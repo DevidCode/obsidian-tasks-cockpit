@@ -4,6 +4,7 @@ import {
 	debounce,
 	MarkdownRenderChild,
 	MarkdownRenderer,
+	Notice,
 	Plugin,
 	PluginSettingTab,
 	Setting,
@@ -17,6 +18,7 @@ interface CockpitSettings {
 	upcomingDays: number; // seuil « Prochainement » en jours
 	laterTag: string; // tag « Plus tard »
 	excludeFolders: string; // dossiers ignorés (préfixes), séparés par des virgules
+	cockpitNotePath: string; // note à ouvrir via la commande « Ouvrir la note Cockpit »
 }
 
 const DEFAULT_SETTINGS: CockpitSettings = {
@@ -24,6 +26,7 @@ const DEFAULT_SETTINGS: CockpitSettings = {
 	upcomingDays: 10,
 	laterTag: "#someday",
 	excludeFolders: "5 Archive, 0 Inbox",
+	cockpitNotePath: "",
 };
 
 // ── Modèle d'une tâche ────────────────────────────────────────────────────────
@@ -102,7 +105,28 @@ export default class CockpitPlugin extends Plugin {
 			}, 60000)
 		);
 
+		// Commande palette : ouvrir la note qui contient le Cockpit.
+		this.addCommand({
+			id: "open-cockpit-note",
+			name: "Ouvrir la note Cockpit",
+			callback: () => this.openCockpitNote(),
+		});
+
 		this.addSettingTab(new CockpitSettingTab(this.app, this));
+	}
+
+	private openCockpitNote() {
+		const path = (this.settings.cockpitNotePath || "").trim();
+		if (!path) {
+			new Notice("Task Cockpit : renseigne le chemin de la note dans les réglages.");
+			return;
+		}
+		const file = this.app.vault.getAbstractFileByPath(path);
+		if (file instanceof TFile) {
+			void this.app.workspace.getLeaf(false).openFile(file);
+		} else {
+			new Notice("Task Cockpit : note introuvable — " + path);
+		}
 	}
 
 	onunload() {
@@ -493,6 +517,18 @@ class CockpitSettingTab extends PluginSettingTab {
 			.addText((t) =>
 				t.setValue(this.plugin.settings.excludeFolders).onChange(async (v) => {
 					this.plugin.settings.excludeFolders = v.trim();
+					await this.plugin.saveState();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName("Note du Cockpit")
+			.setDesc(
+				"Chemin de la note à ouvrir via la commande « Ouvrir la note Cockpit » (palette Cmd/Ctrl+P). Ex : 0 Inbox/Cockpit — Tâches perso.md"
+			)
+			.addText((t) =>
+				t.setValue(this.plugin.settings.cockpitNotePath).onChange(async (v) => {
+					this.plugin.settings.cockpitNotePath = v.trim();
 					await this.plugin.saveState();
 				})
 			);
