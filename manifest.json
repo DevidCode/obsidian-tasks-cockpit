@@ -1,7 +1,7 @@
 {
 	"id": "task-cockpit",
 	"name": "Tasks Cockpit",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"minAppVersion": "1.5.0",
 	"description": "A single, hand-orderable list of your vault tasks grouped by due date. Auto-aggregated, drag to reorder (order persists), auto-refreshed.",
 	"author": "David Feliciano",

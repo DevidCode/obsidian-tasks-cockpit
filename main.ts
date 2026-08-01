@@ -65,6 +65,7 @@ export default class CockpitPlugin extends Plugin {
 	settings: CockpitSettings;
 	order: string[] = []; // ordre manuel = liste d'IDs
 	private pendingIdWrites: { file: TFile; line: number; id: string }[] = [];
+	private idWriteChain: Promise<void> | null = null;
 	private activeBlocks = new Set<HTMLElement>();
 	private renderComps = new Map<HTMLElement, Component>();
 	private lastRenderDay = "";
@@ -229,11 +230,25 @@ export default class CockpitPlugin extends Plugin {
 		return out;
 	}
 
-	/** Écrit les 🆔 manquants dans les notes (par fichier, atomique). */
-	private async applyIdWrites() {
-		if (!this.pendingIdWrites.length) return;
+	/**
+	 * Écrit les 🆔 manquants dans les notes (par fichier, atomique).
+	 * Sérialisé : `refreshAll()` lance tous les blocs en parallèle, donc deux
+	 * rendus peuvent appeler cette méthode en même temps. Sans file d'attente,
+	 * ils écrivaient la même liste deux fois → ` 🆔 x 🆔 x`.
+	 */
+	private applyIdWrites(): Promise<void> {
+		const next = (this.idWriteChain ?? Promise.resolve()).then(() => this.flushIdWrites());
+		this.idWriteChain = next.catch(() => undefined);
+		return next;
+	}
+
+	private async flushIdWrites() {
+		// Capture + vidage SYNCHRONES, avant le moindre await.
+		const writes = this.pendingIdWrites;
+		this.pendingIdWrites = [];
+		if (!writes.length) return;
 		const byFile = new Map<string, { file: TFile; edits: Map<number, string> }>();
-		for (const w of this.pendingIdWrites) {
+		for (const w of writes) {
 			let entry = byFile.get(w.file.path);
 			if (!entry) {
 				entry = { file: w.file, edits: new Map() };
@@ -251,11 +266,13 @@ export default class CockpitPlugin extends Plugin {
 			});
 		}
 		this.selfWriteAt = Date.now();
-		this.pendingIdWrites = [];
 	}
 
 	/** Pose ` 🆔 id` en fin de ligne, mais AVANT un éventuel block-id `^xxx`. */
 	private injectId(line: string, id: string): string {
+		// `vault.process` fournit le contenu FRAIS du disque : si un autre rendu a
+		// posé un 🆔 entre-temps, on le voit et on ne double jamais.
+		if (ID_RE.test(line)) return line;
 		const m = line.match(/\s\^[\w-]+\s*$/);
 		if (m && m.index !== undefined) {
 			return line.slice(0, m.index) + ` 🆔 ${id}` + line.slice(m.index);
