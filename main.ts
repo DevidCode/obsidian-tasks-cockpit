@@ -11,25 +11,42 @@ import {
 	TFile,
 } from "obsidian";
 import Sortable from "sortablejs";
+import {
+	BlockOptions,
+	SortMode,
+	UiLanguage,
+	UiStrings,
+	categorizeTasks,
+	cleanTaskText,
+	formatDueLabel,
+	getUiStrings,
+	parseBlockOptions,
+	resolveLanguage,
+	sortTasks,
+} from "./cockpit_logic";
 
-// ── Réglages ────────────────────────────────────────────────────────────────
+// ── Settings ─────────────────────────────────────────────────────────────────
 interface CockpitSettings {
-	aggregateTags: string; // tags à agréger (préfixe), séparés par des virgules
-	upcomingDays: number; // seuil « Prochainement » en jours
-	laterTag: string; // tag « Plus tard »
-	excludeFolders: string; // dossiers ignorés (préfixes), séparés par des virgules
-	cockpitNotePath: string; // note à ouvrir via la commande « Ouvrir la note Cockpit »
+	aggregateTags: string;
+	upcomingDays: number;
+	laterTag: string;
+	excludeFolders: string;
+	cockpitNotePath: string;
+	defaultSortMode: SortMode;
+	language: UiLanguage;
 }
 
 const DEFAULT_SETTINGS: CockpitSettings = {
-	aggregateTags: "#perso",
+	aggregateTags: "#todo",
 	upcomingDays: 10,
 	laterTag: "#someday",
-	excludeFolders: "5 Archive, 0 Inbox",
+	excludeFolders: "",
 	cockpitNotePath: "",
+	defaultSortMode: "manual",
+	language: "auto",
 };
 
-// ── Modèle d'une tâche ────────────────────────────────────────────────────────
+// ── Task model ───────────────────────────────────────────────────────────────
 interface CockpitTask {
 	file: TFile;
 	line: number;
@@ -40,7 +57,11 @@ interface CockpitTask {
 	diff: number | null;
 }
 
-// Accès (typé) à l'API publique du plugin Tasks, si présent.
+interface BlockState {
+	source: string;
+	sortOverride?: SortMode;
+}
+
 interface TasksApi {
 	executeToggleTaskDoneCommand?: (line: string, path: string) => string;
 }
@@ -56,6 +77,14 @@ function getTasksApi(app: App): TasksApi | undefined {
 	return host.plugins?.plugins?.["obsidian-tasks-plugin"]?.apiV1;
 }
 
+function getObsidianLocale(): string {
+	try {
+		return window.localStorage.getItem("language") ?? navigator.language ?? "en";
+	} catch {
+		return "en";
+	}
+}
+
 function errMsg(e: unknown): string {
 	return e instanceof Error ? e.message : String(e);
 }
@@ -63,25 +92,30 @@ function errMsg(e: unknown): string {
 // ── Plugin ───────────────────────────────────────────────────────────────────
 export default class CockpitPlugin extends Plugin {
 	settings: CockpitSettings;
-	order: string[] = []; // ordre manuel = liste d'IDs
+	order: string[] = []; // manual order = list of task IDs
 	private pendingIdWrites: { file: TFile; line: number; id: string }[] = [];
 	private idWriteChain: Promise<void> | null = null;
-	private activeBlocks = new Set<HTMLElement>();
+	private activeBlocks = new Map<HTMLElement, BlockState>();
 	private renderComps = new Map<HTMLElement, Component>();
 	private lastRenderDay = "";
 	private selfWriteAt = 0;
 	private debouncedRefresh = debounce(() => this.refreshAll(), 700, false);
 
+	getStrings(): UiStrings {
+		const lang = resolveLanguage(this.settings.language, getObsidianLocale());
+		return getUiStrings(lang);
+	}
+
 	async onload() {
 		await this.loadState();
 
-		this.registerMarkdownCodeBlockProcessor("cockpit", async (_source, el, ctx) => {
-			this.activeBlocks.add(el);
+		this.registerMarkdownCodeBlockProcessor("cockpit", async (source, el, ctx) => {
+			this.activeBlocks.set(el, { source });
 			ctx.addChild(new CockpitBlock(el, () => this.disposeBlock(el)));
 			await this.renderInto(el);
 		});
 
-		// Auto-refresh quand une tâche change dans le vault (en ignorant nos propres écritures).
+		// Auto-refresh when a task changes in the vault (ignoring our own writes).
 		this.registerEvent(
 			this.app.metadataCache.on("changed", () => {
 				if (Date.now() - this.selfWriteAt < 1500) return;
@@ -99,17 +133,16 @@ export default class CockpitPlugin extends Plugin {
 			})
 		);
 
-		// Changement de jour → recalcul des horizons (en cours / prochainement / plus tard).
+		// Day rollover -> recompute horizons.
 		this.registerInterval(
 			window.setInterval(() => {
 				if (this.todayStr() !== this.lastRenderDay) this.refreshAll();
 			}, 60000)
 		);
 
-		// Commande palette : ouvrir la note qui contient le Cockpit.
 		this.addCommand({
 			id: "open-cockpit-note",
-			name: "Ouvrir la note Cockpit",
+			name: this.getStrings().cmdOpenCockpit,
 			callback: () => this.openCockpitNote(),
 		});
 
@@ -117,16 +150,17 @@ export default class CockpitPlugin extends Plugin {
 	}
 
 	private openCockpitNote() {
+		const s = this.getStrings();
 		const path = (this.settings.cockpitNotePath || "").trim();
 		if (!path) {
-			new Notice("Task Cockpit : renseigne le chemin de la note dans les réglages.");
+			new Notice(s.noticeSetPath);
 			return;
 		}
 		const file = this.app.vault.getAbstractFileByPath(path);
 		if (file instanceof TFile) {
 			void this.app.workspace.getLeaf(false).openFile(file);
 		} else {
-			new Notice("Task Cockpit : note introuvable — " + path);
+			new Notice(s.noticeNotFound + path);
 		}
 	}
 
@@ -147,8 +181,8 @@ export default class CockpitPlugin extends Plugin {
 		return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 	}
 
-	private refreshAll() {
-		for (const el of this.activeBlocks) void this.renderInto(el);
+	refreshAll() {
+		for (const el of this.activeBlocks.keys()) void this.renderInto(el);
 	}
 
 	async loadState() {
@@ -162,7 +196,7 @@ export default class CockpitPlugin extends Plugin {
 		await this.saveData(Object.assign({}, this.settings, { order: this.order }));
 	}
 
-	// ── Agrégation ──────────────────────────────────────────────────────────────
+	// ── Aggregation ──────────────────────────────────────────────────────────
 	private parseList(csv: string): string[] {
 		return csv
 			.split(",")
@@ -178,9 +212,9 @@ export default class CockpitPlugin extends Plugin {
 		return "tlc-" + Math.random().toString(36).slice(2, 8);
 	}
 
-	async collectTasks(): Promise<CockpitTask[]> {
-		const wantedTags = this.parseList(this.settings.aggregateTags);
-		const later = this.settings.laterTag.trim();
+	async collectTasks(blockOpts: BlockOptions): Promise<CockpitTask[]> {
+		const wantedTags = this.parseList(blockOpts.tags ?? this.settings.aggregateTags);
+		const later = (blockOpts.laterTag ?? this.settings.laterTag).trim();
 		const excludes = this.parseList(this.settings.excludeFolders);
 
 		const today = new Date();
@@ -203,7 +237,9 @@ export default class CockpitPlugin extends Plugin {
 				const raw = lines[lineNo] ?? "";
 
 				const lineTags = raw.match(TAG_RE) ?? [];
-				if (!lineTags.some((t) => wantedTags.some((w) => this.matchesTag(t, w)))) continue;
+				if (wantedTags.length > 0 && !lineTags.some((t) => wantedTags.some((w) => this.matchesTag(t, w)))) {
+					continue;
+				}
 
 				const isLater = !!later && lineTags.some((t) => this.matchesTag(t, later));
 				const dueM = raw.match(DUE_RE);
@@ -231,10 +267,7 @@ export default class CockpitPlugin extends Plugin {
 	}
 
 	/**
-	 * Écrit les 🆔 manquants dans les notes (par fichier, atomique).
-	 * Sérialisé : `refreshAll()` lance tous les blocs en parallèle, donc deux
-	 * rendus peuvent appeler cette méthode en même temps. Sans file d'attente,
-	 * ils écrivaient la même liste deux fois → ` 🆔 x 🆔 x`.
+	 * Writes missing 🆔 tokens atomically per file, serialized across concurrent renders.
 	 */
 	private applyIdWrites(): Promise<void> {
 		const next = (this.idWriteChain ?? Promise.resolve()).then(() => this.flushIdWrites());
@@ -243,7 +276,6 @@ export default class CockpitPlugin extends Plugin {
 	}
 
 	private async flushIdWrites() {
-		// Capture + vidage SYNCHRONES, avant le moindre await.
 		const writes = this.pendingIdWrites;
 		this.pendingIdWrites = [];
 		if (!writes.length) return;
@@ -268,10 +300,8 @@ export default class CockpitPlugin extends Plugin {
 		this.selfWriteAt = Date.now();
 	}
 
-	/** Pose ` 🆔 id` en fin de ligne, mais AVANT un éventuel block-id `^xxx`. */
+	/** Places ` 🆔 id` at end of line, before any optional block-id `^xxx`. */
 	private injectId(line: string, id: string): string {
-		// `vault.process` fournit le contenu FRAIS du disque : si un autre rendu a
-		// posé un 🆔 entre-temps, on le voit et on ne double jamais.
 		if (ID_RE.test(line)) return line;
 		const m = line.match(/\s\^[\w-]+\s*$/);
 		if (m && m.index !== undefined) {
@@ -280,35 +310,7 @@ export default class CockpitPlugin extends Plugin {
 		return line.replace(/\s+$/, "") + ` 🆔 ${id}`;
 	}
 
-	categorize(tasks: CockpitTask[]) {
-		const up = this.settings.upcomingDays;
-		const enCours: CockpitTask[] = [];
-		const prochain: CockpitTask[] = [];
-		const plusTard: CockpitTask[] = [];
-		for (const t of tasks) {
-			if (t.isLater) plusTard.push(t);
-			else if (t.diff === null) enCours.push(t);
-			else if (t.diff <= 0) enCours.push(t);
-			else if (t.diff <= up) prochain.push(t);
-			else plusTard.push(t);
-		}
-		return { enCours, prochain, plusTard };
-	}
-
-	/** Trie une section selon l'ordre manuel (IDs). Les nouvelles tâches remontent en tête. */
-	private sortByOrder(tasks: CockpitTask[]): CockpitTask[] {
-		const idx = new Map(this.order.map((id, i) => [id, i]));
-		return tasks.slice().sort((a, b) => {
-			const ia = idx.has(a.id) ? (idx.get(a.id) as number) : -1;
-			const ib = idx.has(b.id) ? (idx.get(b.id) as number) : -1;
-			if (ia === -1 && ib === -1) return (a.diff ?? 9e9) - (b.diff ?? 9e9);
-			if (ia === -1) return -1;
-			if (ib === -1) return 1;
-			return ia - ib;
-		});
-	}
-
-	// ── Rendu ───────────────────────────────────────────────────────────────────
+	// ── Rendering ────────────────────────────────────────────────────────────
 	async renderInto(el: HTMLElement) {
 		const prev = this.renderComps.get(el);
 		if (prev) prev.unload();
@@ -316,39 +318,94 @@ export default class CockpitPlugin extends Plugin {
 		comp.load();
 		this.renderComps.set(el, comp);
 
+		const state = this.activeBlocks.get(el) ?? { source: "" };
+		const blockOpts = parseBlockOptions(state.source);
+		const sortMode: SortMode =
+			state.sortOverride ?? blockOpts.sort ?? this.settings.defaultSortMode ?? "manual";
+		const upcomingDays = blockOpts.upcomingDays ?? this.settings.upcomingDays;
+		const strings = this.getStrings();
+
 		el.empty();
-		const root = el.createDiv({ cls: "cockpit" });
+		const root = el.createDiv({
+			cls: sortMode === "due" ? "cockpit cockpit-sorted-due" : "cockpit",
+		});
 
 		const header = root.createDiv({ cls: "cockpit-header" });
-		header.createSpan({ cls: "cockpit-htitle", text: "🛫 Cockpit" });
-		const btn = header.createEl("button", { cls: "cockpit-refresh", text: "⟳" });
-		btn.setAttr("aria-label", "Rafraîchir");
+		header.createSpan({
+			cls: "cockpit-htitle",
+			text: blockOpts.title || strings.defaultTitle,
+		});
+
+		const actions = header.createDiv({ cls: "cockpit-actions" });
+
+		const sortBtn = actions.createEl("button", {
+			cls:
+				sortMode === "due"
+					? "cockpit-sort-toggle is-due"
+					: "cockpit-sort-toggle",
+			text: sortMode === "due" ? strings.sortDue : strings.sortManual,
+		});
+		sortBtn.setAttr("aria-label", strings.sortToggleTip);
+		sortBtn.setAttr("title", strings.sortToggleTip);
+		this.onClickLP(sortBtn, () => {
+			state.sortOverride = sortMode === "manual" ? "due" : "manual";
+			this.activeBlocks.set(el, state);
+			void this.renderInto(el);
+		});
+
+		const btn = actions.createEl("button", { cls: "cockpit-refresh", text: "⟳" });
+		btn.setAttr("aria-label", strings.refresh);
+		btn.setAttr("title", strings.refresh);
 		this.onClickLP(btn, () => this.renderInto(el));
 
 		const body = root.createDiv({ cls: "cockpit-body" });
-		body.setText("Chargement…");
+		body.setText(strings.loading);
 
 		try {
-			const tasks = await this.collectTasks();
+			const tasks = await this.collectTasks(blockOpts);
 			try {
 				await this.applyIdWrites();
 			} catch (e) {
-				console.error("Task Cockpit — écriture des IDs échouée :", e);
+				console.error("Tasks Cockpit — ID write failed:", e);
 			}
 
 			body.empty();
 			const rerender = () => {
 				void this.renderInto(el);
 			};
-			const cat = this.categorize(tasks);
-			await this.renderSection(body, "🔴 En cours", this.sortByOrder(cat.enCours), rerender, comp);
-			await this.renderSection(body, "🟡 Prochainement", this.sortByOrder(cat.prochain), rerender, comp);
-			await this.renderSection(body, "🟢 Plus tard", this.sortByOrder(cat.plusTard), rerender, comp);
+			const cat = categorizeTasks(tasks, upcomingDays);
+			await this.renderSection(
+				body,
+				strings.secInProgress,
+				sortTasks(cat.inProgress, this.order, sortMode),
+				rerender,
+				comp,
+				sortMode,
+				strings
+			);
+			await this.renderSection(
+				body,
+				strings.secUpcoming,
+				sortTasks(cat.upcoming, this.order, sortMode),
+				rerender,
+				comp,
+				sortMode,
+				strings
+			);
+			await this.renderSection(
+				body,
+				strings.secLater,
+				sortTasks(cat.later, this.order, sortMode),
+				rerender,
+				comp,
+				sortMode,
+				strings
+			);
 			this.lastRenderDay = this.todayStr();
 		} catch (e) {
 			body.empty();
-			body.createDiv({ cls: "cockpit-error", text: "⚠️ Erreur : " + errMsg(e) });
-			console.error("Task Cockpit — rendu échoué :", e);
+			body.createDiv({ cls: "cockpit-error", text: strings.errorPrefix + errMsg(e) });
+			console.error("Tasks Cockpit — render failed:", e);
 		}
 	}
 
@@ -357,7 +414,9 @@ export default class CockpitPlugin extends Plugin {
 		title: string,
 		tasks: CockpitTask[],
 		rerender: () => void,
-		comp: Component
+		comp: Component,
+		sortMode: SortMode,
+		strings: UiStrings
 	) {
 		const sec = root.createDiv({ cls: "cockpit-section" });
 		sec.createDiv({ cls: "cockpit-section-title", text: `${title} (${tasks.length})` });
@@ -372,10 +431,20 @@ export default class CockpitPlugin extends Plugin {
 			const li = ul.createEl("li", { cls: "cockpit-task" });
 			li.dataset.id = t.id;
 
-			li.createSpan({ cls: "cockpit-grip", text: "⠿" }).setAttr("aria-label", "Glisser");
+			const grip = li.createSpan({
+				cls: sortMode === "due" ? "cockpit-grip is-disabled" : "cockpit-grip",
+				text: "⠿",
+			});
+			grip.setAttr(
+				"aria-label",
+				sortMode === "due" ? strings.dragDisabledTip : strings.dragLabel
+			);
+			if (sortMode === "due") {
+				grip.setAttr("title", strings.dragDisabledTip);
+			}
 
 			const box = li.createSpan({ cls: "cockpit-box", text: "▢" });
-			box.setAttr("aria-label", "Marquer fait");
+			box.setAttr("aria-label", strings.markDone);
 			this.onClickLP(box, async () => {
 				box.setText("☑");
 				await this.completeTask(t);
@@ -383,62 +452,58 @@ export default class CockpitPlugin extends Plugin {
 			});
 
 			const txt = li.createSpan({ cls: "cockpit-text" });
-			await MarkdownRenderer.render(this.app, this.cleanText(t.raw) || "(tâche)", txt, t.file.path, comp);
+			await MarkdownRenderer.render(
+				this.app,
+				cleanTaskText(t.raw) || strings.untitledTask,
+				txt,
+				t.file.path,
+				comp
+			);
 
 			if (/🔁/.test(t.raw)) li.createSpan({ cls: "cockpit-recur", text: "🔁" });
-			li.createSpan({ cls: "cockpit-due", text: this.dueLabel(t.diff) });
+			const dueCls =
+				t.diff !== null && t.diff < 0
+					? "cockpit-due is-overdue"
+					: t.diff === 0
+						? "cockpit-due is-today"
+						: "cockpit-due";
+			li.createSpan({ cls: dueCls, text: formatDueLabel(t.diff, strings) });
 
 			const src = li.createEl("a", { cls: "cockpit-src", text: "↗" });
 			src.setAttr("aria-label", t.file.basename);
+			src.setAttr("title", t.file.basename);
 			this.onClickLP(src, () => this.openTask(t));
 		}
 
-		Sortable.create(ul, {
-			handle: ".cockpit-grip",
-			animation: 150,
-			ghostClass: "cockpit-ghost",
-			onEnd: () => {
-				void this.persistOrder(root);
-			},
-		});
+		if (sortMode === "manual") {
+			Sortable.create(ul, {
+				handle: ".cockpit-grip",
+				animation: 150,
+				ghostClass: "cockpit-ghost",
+				onEnd: () => {
+					void this.persistOrder(root);
+				},
+			});
+		}
 	}
 
-	/** Reconstruit l'ordre global à partir de l'ordre affiché (toutes sections). */
+	/** Rebuilds global manual order from currently displayed tasks while preserving IDs from other blocks. */
 	private async persistOrder(root: HTMLElement) {
-		const ids: string[] = [];
+		const visibleIds: string[] = [];
 		root.querySelectorAll<HTMLElement>(".cockpit-task").forEach((li) => {
-			if (li.dataset.id) ids.push(li.dataset.id);
+			if (li.dataset.id) visibleIds.push(li.dataset.id);
 		});
-		this.order = ids;
+		const visibleSet = new Set(visibleIds);
+		const preservedOthers = this.order.filter((id) => !visibleSet.has(id));
+		this.order = [...visibleIds, ...preservedOthers];
 		await this.saveState();
-	}
-
-	private cleanText(raw: string): string {
-		let s = raw;
-		s = s.replace(/^\s*[-*+]\s*\[[ ]\]\s*/, ""); // case à cocher
-		s = s.replace(/\*\([^)]*\)\*/g, ""); // provenance
-		s = s.replace(/🔁[^📅⏳🛫➕✅🔺⏫🔼🔽⏬🆔⛔#]*/gu, ""); // récurrence → badge
-		s = s.replace(/[📅⏳🛫➕✅]\s*\d{4}-\d{2}-\d{2}/gu, ""); // dates Tasks
-		s = s.replace(/[🔺⏫🔼🔽⏬]/gu, ""); // priorité
-		s = s.replace(/🆔\s*\S+/gu, "").replace(/⛔\s*\S+/gu, ""); // id / dépendances
-		s = s.replace(/#[A-Za-z0-9_/\-À-ÿ]+/g, ""); // tags
-		s = s.replace(/\s{2,}/g, " ").trim();
-		return s;
-	}
-
-	private dueLabel(diff: number | null): string {
-		if (diff === null) return "sans date";
-		if (diff < 0) return `retard ${-diff} j`;
-		if (diff === 0) return "aujourd'hui";
-		return `dans ${diff} j`;
 	}
 
 	private openTask(t: CockpitTask) {
 		void this.app.workspace.getLeaf(false).openFile(t.file, { eState: { line: t.line } });
 	}
 
-	/** Rend un élément cliquable de façon fiable DANS un bloc de code en Live Preview :
-	 *  on neutralise le mousedown (sinon CodeMirror place le curseur et re-rend le bloc). */
+	/** Reliable clicks inside a Live Preview code block (prevents CodeMirror focusing the fence). */
 	private onClickLP(el: HTMLElement, handler: (e: MouseEvent) => unknown) {
 		el.addEventListener("mousedown", (e) => {
 			e.preventDefault();
@@ -451,7 +516,7 @@ export default class CockpitPlugin extends Plugin {
 		});
 	}
 
-	/** Coche la tâche dans sa note source. Récurrence gérée par le plugin Tasks (occurrence suivante). */
+	/** Ticks the task in its source note (delegating recurrence rollover to Tasks plugin if installed). */
 	private async completeTask(t: CockpitTask) {
 		const tasksApi = getTasksApi(this.app);
 		await this.app.vault.process(t.file, (data) => {
@@ -468,7 +533,7 @@ export default class CockpitPlugin extends Plugin {
 					const toggled = tasksApi.executeToggleTaskDoneCommand(orig, t.file.path);
 					lines.splice(idx, 1, ...toggled.split("\n"));
 				} catch (e) {
-					console.error("Task Cockpit — bascule via Tasks échouée, fallback simple :", e);
+					console.error("Tasks Cockpit — Tasks API toggle failed, falling back:", e);
 					lines[idx] = orig.replace(/\[ \]/, "[x]");
 				}
 			} else {
@@ -480,7 +545,7 @@ export default class CockpitPlugin extends Plugin {
 	}
 }
 
-// ── Onglet de réglages ────────────────────────────────────────────────────────
+// ── Settings tab ─────────────────────────────────────────────────────────────
 class CockpitSettingTab extends PluginSettingTab {
 	plugin: CockpitPlugin;
 
@@ -492,12 +557,43 @@ class CockpitSettingTab extends PluginSettingTab {
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
+		const s = this.plugin.getStrings();
 
 		new Setting(containerEl)
-			.setName("Tags à agréger")
-			.setDesc(
-				"Tâches à faire remonter (séparés par des virgules). Filtrage par préfixe : #perso ramène aussi #perso/routine/quotidien."
-			)
+			.setName(s.setLanguageName)
+			.setDesc(s.setLanguageDesc)
+			.addDropdown((d) =>
+				d
+					.addOption("auto", "Auto (Obsidian)")
+					.addOption("en", "English")
+					.addOption("fr", "Français")
+					.setValue(this.plugin.settings.language)
+					.onChange(async (v) => {
+						this.plugin.settings.language = v as UiLanguage;
+						await this.plugin.saveState();
+						this.plugin.refreshAll();
+						this.display();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(s.setDefaultSortName)
+			.setDesc(s.setDefaultSortDesc)
+			.addDropdown((d) =>
+				d
+					.addOption("manual", s.sortManual)
+					.addOption("due", s.sortDue)
+					.setValue(this.plugin.settings.defaultSortMode)
+					.onChange(async (v) => {
+						this.plugin.settings.defaultSortMode = v as SortMode;
+						await this.plugin.saveState();
+						this.plugin.refreshAll();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(s.setTagsName)
+			.setDesc(s.setTagsDesc)
 			.addText((t) =>
 				t.setValue(this.plugin.settings.aggregateTags).onChange(async (v) => {
 					this.plugin.settings.aggregateTags = v.trim();
@@ -506,12 +602,12 @@ class CockpitSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Seuil « Prochainement » (jours)")
-			.setDesc("Une tâche due dans ce nombre de jours ou moins va dans « Prochainement ».")
+			.setName(s.setUpcomingName)
+			.setDesc(s.setUpcomingDesc)
 			.addText((t) =>
 				t.setValue(String(this.plugin.settings.upcomingDays)).onChange(async (v) => {
 					const n = parseInt(v, 10);
-					if (!isNaN(n) && n > 0) {
+					if (!Number.isNaN(n) && n > 0) {
 						this.plugin.settings.upcomingDays = n;
 						await this.plugin.saveState();
 					}
@@ -519,8 +615,8 @@ class CockpitSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Tag « Plus tard »")
-			.setDesc("Les tâches portant ce tag vont dans « Plus tard ».")
+			.setName(s.setLaterName)
+			.setDesc(s.setLaterDesc)
 			.addText((t) =>
 				t.setValue(this.plugin.settings.laterTag).onChange(async (v) => {
 					this.plugin.settings.laterTag = v.trim();
@@ -529,8 +625,8 @@ class CockpitSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Dossiers exclus")
-			.setDesc("Chemins ignorés (préfixes), séparés par des virgules. Ex : 5 Archive, 0 Inbox.")
+			.setName(s.setExcludeName)
+			.setDesc(s.setExcludeDesc)
 			.addText((t) =>
 				t.setValue(this.plugin.settings.excludeFolders).onChange(async (v) => {
 					this.plugin.settings.excludeFolders = v.trim();
@@ -539,10 +635,8 @@ class CockpitSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Note du Cockpit")
-			.setDesc(
-				"Chemin de la note à ouvrir via la commande « Ouvrir la note Cockpit » (palette Cmd/Ctrl+P). Ex : 0 Inbox/Cockpit — Tâches perso.md"
-			)
+			.setName(s.setPathName)
+			.setDesc(s.setPathDesc)
 			.addText((t) =>
 				t.setValue(this.plugin.settings.cockpitNotePath).onChange(async (v) => {
 					this.plugin.settings.cockpitNotePath = v.trim();
@@ -552,7 +646,6 @@ class CockpitSettingTab extends PluginSettingTab {
 	}
 }
 
-// Cycle de vie d'un bloc ```cockpit``` (pour se désinscrire à sa destruction).
 class CockpitBlock extends MarkdownRenderChild {
 	constructor(containerEl: HTMLElement, private onUnloadCb: () => void) {
 		super(containerEl);

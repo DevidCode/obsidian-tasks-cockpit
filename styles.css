@@ -18,6 +18,30 @@
 	font-weight: 600;
 }
 
+.cockpit-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.cockpit-sort-toggle {
+	cursor: pointer;
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-primary);
+	font-size: 0.78em;
+	padding: 2px 8px;
+	border-radius: 6px;
+	color: var(--text-muted);
+}
+.cockpit-sort-toggle:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+.cockpit-sort-toggle.is-due {
+	border-color: var(--interactive-accent);
+	color: var(--text-normal);
+}
+
 .cockpit-refresh {
 	cursor: pointer;
 	border: none;
@@ -81,6 +105,11 @@
 .cockpit-grip:active {
 	cursor: grabbing;
 }
+.cockpit-grip.is-disabled {
+	cursor: default;
+	opacity: 0.22;
+	pointer-events: none;
+}
 
 .cockpit-ghost {
 	opacity: 0.4;
@@ -115,6 +144,14 @@
 	font-size: 0.78em;
 	color: var(--text-muted);
 	white-space: nowrap;
+}
+.cockpit-due.is-overdue {
+	color: var(--text-error);
+	font-weight: 500;
+}
+.cockpit-due.is-today {
+	color: var(--text-accent);
+	font-weight: 500;
 }
 
 .cockpit-src {

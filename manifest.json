@@ -1,10 +1,11 @@
 {
 	"id": "task-cockpit",
 	"name": "Tasks Cockpit",
-	"version": "1.1.1",
+	"version": "1.2.0",
 	"minAppVersion": "1.5.0",
-	"description": "A single, hand-orderable list of your vault tasks grouped by due date. Auto-aggregated, drag to reorder (order persists), auto-refreshed.",
-	"author": "David Feliciano",
-	"authorUrl": "https://david-feliciano.com",
+	"description": "A single, hand-orderable list of your vault tasks grouped by due date. Auto-aggregated, drag to reorder (order persists), due-date toggle, auto-refreshed.",
+	"author": "DevidCode",
+	"authorUrl": "https://github.com/DevidCode",
+	"fundingUrl": "https://ko-fi.com/devidcode",
 	"isDesktopOnly": false
 }
