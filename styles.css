@@ -1,4 +1,4 @@
-/* Task Cockpit — styles */
+/* Tasks Cockpit — styles */
 
 .cockpit {
 	border: 1px solid var(--background-modifier-border);
@@ -11,6 +11,8 @@
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 6px;
 	margin-bottom: 6px;
 }
 
@@ -21,9 +23,11 @@
 .cockpit-actions {
 	display: flex;
 	align-items: center;
-	gap: 6px;
+	gap: 5px;
+	flex-wrap: wrap;
 }
 
+.cockpit-tool-btn,
 .cockpit-sort-toggle {
 	cursor: pointer;
 	border: 1px solid var(--background-modifier-border);
@@ -33,11 +37,14 @@
 	border-radius: 6px;
 	color: var(--text-muted);
 }
+.cockpit-tool-btn:hover,
 .cockpit-sort-toggle:hover {
 	background: var(--background-modifier-hover);
 	color: var(--text-normal);
 }
-.cockpit-sort-toggle.is-due {
+.cockpit-tool-btn.is-active,
+.cockpit-sort-toggle.is-due,
+.cockpit-sort-toggle.is-focus {
 	border-color: var(--interactive-accent);
 	color: var(--text-normal);
 }
@@ -56,6 +63,52 @@
 	color: var(--text-normal);
 }
 
+.cockpit-bar {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin: 6px 0 8px;
+}
+
+.cockpit-input {
+	flex: 1 1 auto;
+	font-size: 0.85em;
+	padding: 4px 8px;
+	border-radius: 6px;
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-primary);
+	color: var(--text-normal);
+}
+
+.cockpit-select {
+	font-size: 0.8em;
+	padding: 3px 6px;
+	border-radius: 6px;
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-primary);
+	color: var(--text-normal);
+}
+
+.cockpit-bar-btn {
+	cursor: pointer;
+	padding: 4px 10px;
+	border-radius: 6px;
+	border: 1px solid var(--interactive-accent);
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+	font-size: 0.82em;
+}
+
+.cockpit-focus-banner {
+	font-size: 0.8em;
+	color: var(--text-accent);
+	padding: 4px 8px;
+	border-radius: 6px;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	margin: 4px 0 6px;
+}
+
 .cockpit-error {
 	color: var(--text-error);
 	font-size: 0.9em;
@@ -71,6 +124,13 @@
 	font-size: 0.9em;
 	color: var(--text-muted);
 	margin: 6px 0 2px;
+	user-select: none;
+}
+.cockpit-section-title.is-collapsible {
+	cursor: pointer;
+}
+.cockpit-section-title.is-collapsible:hover {
+	color: var(--text-normal);
 }
 
 .cockpit-empty {
@@ -84,11 +144,14 @@
 	margin: 0;
 	padding: 0;
 }
+.cockpit-list.is-empty {
+	min-height: 12px;
+}
 
 .cockpit-task {
 	display: flex;
 	align-items: baseline;
-	gap: 8px;
+	gap: 7px;
 	padding: 3px 4px;
 	border-radius: 6px;
 }
@@ -125,6 +188,20 @@
 	color: var(--text-normal);
 }
 
+.cockpit-prio {
+	flex: 0 0 auto;
+	cursor: pointer;
+	font-size: 0.82em;
+	user-select: none;
+}
+.cockpit-prio.is-empty {
+	opacity: 0.18;
+	color: var(--text-muted);
+}
+.cockpit-task:hover .cockpit-prio.is-empty {
+	opacity: 0.65;
+}
+
 .cockpit-text {
 	flex: 1 1 auto;
 }
@@ -144,6 +221,13 @@
 	font-size: 0.78em;
 	color: var(--text-muted);
 	white-space: nowrap;
+	cursor: pointer;
+	padding: 1px 5px;
+	border-radius: 4px;
+}
+.cockpit-due:hover {
+	background: var(--background-modifier-border);
+	color: var(--text-normal);
 }
 .cockpit-due.is-overdue {
 	color: var(--text-error);
@@ -162,4 +246,32 @@
 }
 .cockpit-src:hover {
 	opacity: 1;
+}
+
+/* What's New Modal */
+.cockpit-whatsnew-modal h3 {
+	margin-top: 14px;
+	margin-bottom: 6px;
+	font-size: 1em;
+}
+.cockpit-whatsnew-modal ul,
+.cockpit-whatsnew-modal ol {
+	margin-top: 0;
+	padding-left: 20px;
+}
+.cockpit-whatsnew-modal li {
+	margin-bottom: 5px;
+	line-height: 1.45;
+}
+.cockpit-whatsnew-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	margin-top: 16px;
+	padding-top: 12px;
+	border-top: 1px solid var(--background-modifier-border);
+	gap: 12px;
+}
+.cockpit-whatsnew-links {
+	font-size: 0.85em;
 }

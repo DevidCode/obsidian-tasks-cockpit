@@ -4,46 +4,75 @@ import {
 	debounce,
 	MarkdownRenderChild,
 	MarkdownRenderer,
+	Menu,
+	Modal,
 	Notice,
 	Plugin,
 	PluginSettingTab,
 	Setting,
 	TFile,
+	normalizePath,
 } from "obsidian";
 import Sortable from "sortablejs";
 import {
 	BlockOptions,
+	HorizonKey,
+	PriorityEmoji,
+	ResolvedLanguage,
 	SortMode,
 	UiLanguage,
 	UiStrings,
+	addDaysYmd,
+	applyHorizonMove,
+	buildQuickAddLine,
 	categorizeTasks,
 	cleanTaskText,
+	extractPriority,
+	formatDateYmd,
 	formatDueLabel,
 	getUiStrings,
+	matchesSearchFilter,
+	matchesTagPrefix,
 	parseBlockOptions,
 	resolveLanguage,
+	shouldIncludeByFolders,
+	shouldIncludeByTags,
 	sortTasks,
+	updateTaskDueDate,
+	updateTaskLaterTag,
+	updateTaskPriority,
 } from "./cockpit_logic";
+import { getReleaseNoteForVersion } from "./release_notes";
 
 // ── Settings ─────────────────────────────────────────────────────────────────
 interface CockpitSettings {
 	aggregateTags: string;
+	includeFolders: string;
 	upcomingDays: number;
 	laterTag: string;
 	excludeFolders: string;
 	cockpitNotePath: string;
+	quickAddNotePath: string;
 	defaultSortMode: SortMode;
 	language: UiLanguage;
+	collapsedSections: Record<string, boolean>;
+	showReleaseNotes: boolean;
+	lastSeenVersion: string;
 }
 
 const DEFAULT_SETTINGS: CockpitSettings = {
 	aggregateTags: "#todo",
+	includeFolders: "",
 	upcomingDays: 10,
 	laterTag: "#someday",
 	excludeFolders: "",
 	cockpitNotePath: "",
+	quickAddNotePath: "",
 	defaultSortMode: "manual",
 	language: "auto",
+	collapsedSections: {},
+	showReleaseNotes: true,
+	lastSeenVersion: "",
 };
 
 // ── Task model ───────────────────────────────────────────────────────────────
@@ -55,11 +84,18 @@ interface CockpitTask {
 	due: string | null;
 	isLater: boolean;
 	diff: number | null;
+	priority: PriorityEmoji;
 }
 
 interface BlockState {
 	source: string;
+	sourcePath: string;
 	sortOverride?: SortMode;
+	focusMode?: boolean;
+	showQuickAdd?: boolean;
+	showFilter?: boolean;
+	filterQuery?: string;
+	quickAddDue?: "none" | "today" | "tomorrow";
 }
 
 interface TasksApi {
@@ -92,7 +128,7 @@ function errMsg(e: unknown): string {
 // ── Plugin ───────────────────────────────────────────────────────────────────
 export default class CockpitPlugin extends Plugin {
 	settings: CockpitSettings;
-	order: string[] = []; // manual order = list of task IDs
+	order: string[] = [];
 	private pendingIdWrites: { file: TFile; line: number; id: string }[] = [];
 	private idWriteChain: Promise<void> | null = null;
 	private activeBlocks = new Map<HTMLElement, BlockState>();
@@ -101,21 +137,23 @@ export default class CockpitPlugin extends Plugin {
 	private selfWriteAt = 0;
 	private debouncedRefresh = debounce(() => this.refreshAll(), 700, false);
 
+	getLang(): ResolvedLanguage {
+		return resolveLanguage(this.settings.language, getObsidianLocale());
+	}
+
 	getStrings(): UiStrings {
-		const lang = resolveLanguage(this.settings.language, getObsidianLocale());
-		return getUiStrings(lang);
+		return getUiStrings(this.getLang());
 	}
 
 	async onload() {
 		await this.loadState();
 
 		this.registerMarkdownCodeBlockProcessor("cockpit", async (source, el, ctx) => {
-			this.activeBlocks.set(el, { source });
+			this.activeBlocks.set(el, { source, sourcePath: ctx.sourcePath });
 			ctx.addChild(new CockpitBlock(el, () => this.disposeBlock(el)));
 			await this.renderInto(el);
 		});
 
-		// Auto-refresh when a task changes in the vault (ignoring our own writes).
 		this.registerEvent(
 			this.app.metadataCache.on("changed", () => {
 				if (Date.now() - this.selfWriteAt < 1500) return;
@@ -133,7 +171,6 @@ export default class CockpitPlugin extends Plugin {
 			})
 		);
 
-		// Day rollover -> recompute horizons.
 		this.registerInterval(
 			window.setInterval(() => {
 				if (this.todayStr() !== this.lastRenderDay) this.refreshAll();
@@ -146,7 +183,32 @@ export default class CockpitPlugin extends Plugin {
 			callback: () => this.openCockpitNote(),
 		});
 
+		this.addCommand({
+			id: "show-whats-new",
+			name: this.getStrings().cmdWhatsNew,
+			callback: () => this.openReleaseNotesModal(),
+		});
+
 		this.addSettingTab(new CockpitSettingTab(this.app, this));
+
+		this.app.workspace.onLayoutReady(() => {
+			void this.maybeShowReleaseNotes();
+		});
+	}
+
+	private async maybeShowReleaseNotes() {
+		const ver = this.manifest.version;
+		if (!this.settings.showReleaseNotes) return;
+		if (this.settings.lastSeenVersion === ver) return;
+		if (!getReleaseNoteForVersion(ver, this.getLang())) return;
+
+		this.settings.lastSeenVersion = ver;
+		await this.saveState();
+		this.openReleaseNotesModal();
+	}
+
+	openReleaseNotesModal() {
+		new ReleaseNotesModal(this.app, this).open();
 	}
 
 	private openCockpitNote() {
@@ -189,6 +251,9 @@ export default class CockpitPlugin extends Plugin {
 		const d = ((await this.loadData()) ?? {}) as Partial<CockpitSettings> & { order?: unknown };
 		const { order, ...rest } = d;
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, rest);
+		if (!this.settings.collapsedSections || typeof this.settings.collapsedSections !== "object") {
+			this.settings.collapsedSections = {};
+		}
 		this.order = Array.isArray(order) ? (order as string[]) : [];
 	}
 
@@ -197,25 +262,14 @@ export default class CockpitPlugin extends Plugin {
 	}
 
 	// ── Aggregation ──────────────────────────────────────────────────────────
-	private parseList(csv: string): string[] {
-		return csv
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean);
-	}
-
-	private matchesTag(tag: string, wanted: string): boolean {
-		return tag === wanted || tag.startsWith(wanted + "/");
-	}
-
 	private genId(): string {
 		return "tlc-" + Math.random().toString(36).slice(2, 8);
 	}
 
 	async collectTasks(blockOpts: BlockOptions): Promise<CockpitTask[]> {
-		const wantedTags = this.parseList(blockOpts.tags ?? this.settings.aggregateTags);
+		const wantedTagsCsv = blockOpts.tags ?? this.settings.aggregateTags;
+		const includeFoldersCsv = blockOpts.folders ?? this.settings.includeFolders;
 		const later = (blockOpts.laterTag ?? this.settings.laterTag).trim();
-		const excludes = this.parseList(this.settings.excludeFolders);
 
 		const today = new Date();
 		today.setHours(0, 0, 0, 0);
@@ -224,7 +278,9 @@ export default class CockpitPlugin extends Plugin {
 		const out: CockpitTask[] = [];
 
 		for (const file of this.app.vault.getMarkdownFiles()) {
-			if (excludes.some((pre) => file.path === pre || file.path.startsWith(pre + "/"))) continue;
+			if (!shouldIncludeByFolders(file.path, includeFoldersCsv, this.settings.excludeFolders)) {
+				continue;
+			}
 
 			const items = this.app.metadataCache.getFileCache(file)?.listItems;
 			if (!items || !items.some((li) => li.task === " ")) continue;
@@ -237,11 +293,9 @@ export default class CockpitPlugin extends Plugin {
 				const raw = lines[lineNo] ?? "";
 
 				const lineTags = raw.match(TAG_RE) ?? [];
-				if (wantedTags.length > 0 && !lineTags.some((t) => wantedTags.some((w) => this.matchesTag(t, w)))) {
-					continue;
-				}
+				if (!shouldIncludeByTags(lineTags, wantedTagsCsv)) continue;
 
-				const isLater = !!later && lineTags.some((t) => this.matchesTag(t, later));
+				const isLater = !!later && lineTags.some((t) => matchesTagPrefix(t, later));
 				const dueM = raw.match(DUE_RE);
 				const due = dueM ? dueM[1] : null;
 
@@ -260,15 +314,21 @@ export default class CockpitPlugin extends Plugin {
 					this.pendingIdWrites.push({ file, line: lineNo, id });
 				}
 
-				out.push({ file, line: lineNo, raw, id, due, isLater, diff });
+				out.push({
+					file,
+					line: lineNo,
+					raw,
+					id,
+					due,
+					isLater,
+					diff,
+					priority: extractPriority(raw),
+				});
 			}
 		}
 		return out;
 	}
 
-	/**
-	 * Writes missing 🆔 tokens atomically per file, serialized across concurrent renders.
-	 */
 	private applyIdWrites(): Promise<void> {
 		const next = (this.idWriteChain ?? Promise.resolve()).then(() => this.flushIdWrites());
 		this.idWriteChain = next.catch(() => undefined);
@@ -300,7 +360,6 @@ export default class CockpitPlugin extends Plugin {
 		this.selfWriteAt = Date.now();
 	}
 
-	/** Places ` 🆔 id` at end of line, before any optional block-id `^xxx`. */
 	private injectId(line: string, id: string): string {
 		if (ID_RE.test(line)) return line;
 		const m = line.match(/\s\^[\w-]+\s*$/);
@@ -308,6 +367,64 @@ export default class CockpitPlugin extends Plugin {
 			return line.slice(0, m.index) + ` 🆔 ${id}` + line.slice(m.index);
 		}
 		return line.replace(/\s+$/, "") + ` 🆔 ${id}`;
+	}
+
+	// ── Task line mutations ──────────────────────────────────────────────────
+	private async mutateTaskLine(t: CockpitTask, transform: (line: string) => string) {
+		await this.app.vault.process(t.file, (data) => {
+			const lines = data.split("\n");
+			let idx = t.line;
+			if (lines[idx] === undefined || !lines[idx].includes(t.id)) {
+				idx = lines.findIndex((l) => l.includes(t.id));
+			}
+			if (idx < 0 || lines[idx] === undefined) return data;
+			lines[idx] = transform(lines[idx]);
+			return lines.join("\n");
+		});
+		this.selfWriteAt = Date.now();
+	}
+
+	private async appendQuickTask(
+		text: string,
+		dueChoice: "none" | "today" | "tomorrow",
+		blockOpts: BlockOptions,
+		sourcePath: string
+	): Promise<boolean> {
+		const strings = this.getStrings();
+		const clean = text.trim();
+		if (!clean) {
+			new Notice(strings.quickAddEmptyNotice);
+			return false;
+		}
+		const now = new Date();
+		const dueYmd =
+			dueChoice === "today"
+				? formatDateYmd(now)
+				: dueChoice === "tomorrow"
+					? addDaysYmd(now, 1)
+					: null;
+		const wantedTags = blockOpts.tags ?? this.settings.aggregateTags;
+		const taskLine = buildQuickAddLine(clean, wantedTags, dueYmd);
+
+		const configuredPath = (this.settings.quickAddNotePath || "").trim();
+		const targetPath = normalizePath(configuredPath || sourcePath || this.settings.cockpitNotePath);
+		if (!targetPath) {
+			new Notice(strings.noticeSetPath);
+			return false;
+		}
+
+		let targetFile = this.app.vault.getAbstractFileByPath(targetPath);
+		if (!(targetFile instanceof TFile)) {
+			targetFile = await this.app.vault.create(targetPath, taskLine + "\n");
+		} else {
+			await this.app.vault.process(targetFile, (data) => {
+				const sep = data.endsWith("\n") || data.length === 0 ? "" : "\n";
+				return data + sep + taskLine + "\n";
+			});
+		}
+		this.selfWriteAt = Date.now();
+		new Notice(strings.quickAddCreated(targetPath));
+		return true;
 	}
 
 	// ── Rendering ────────────────────────────────────────────────────────────
@@ -318,11 +435,13 @@ export default class CockpitPlugin extends Plugin {
 		comp.load();
 		this.renderComps.set(el, comp);
 
-		const state = this.activeBlocks.get(el) ?? { source: "" };
+		const state = this.activeBlocks.get(el) ?? { source: "", sourcePath: "" };
 		const blockOpts = parseBlockOptions(state.source);
 		const sortMode: SortMode =
 			state.sortOverride ?? blockOpts.sort ?? this.settings.defaultSortMode ?? "manual";
 		const upcomingDays = blockOpts.upcomingDays ?? this.settings.upcomingDays;
+		const laterTag = (blockOpts.laterTag ?? this.settings.laterTag).trim();
+		const focusMode = Boolean(state.focusMode);
 		const strings = this.getStrings();
 
 		el.empty();
@@ -338,11 +457,52 @@ export default class CockpitPlugin extends Plugin {
 
 		const actions = header.createDiv({ cls: "cockpit-actions" });
 
-		const sortBtn = actions.createEl("button", {
+		// Quick-add toggle
+		const addBtn = actions.createEl("button", {
+			cls: state.showQuickAdd ? "cockpit-tool-btn is-active" : "cockpit-tool-btn",
+			text: strings.quickAddBtn,
+		});
+		addBtn.setAttr("aria-label", strings.quickAddTitle);
+		addBtn.setAttr("title", strings.quickAddTitle);
+		this.onClickLP(addBtn, () => {
+			state.showQuickAdd = !state.showQuickAdd;
+			this.activeBlocks.set(el, state);
+			void this.renderInto(el);
+		});
+
+		// Filter toggle
+		const filterBtn = actions.createEl("button", {
 			cls:
-				sortMode === "due"
-					? "cockpit-sort-toggle is-due"
-					: "cockpit-sort-toggle",
+				state.showFilter || state.filterQuery
+					? "cockpit-tool-btn is-active"
+					: "cockpit-tool-btn",
+			text: "🔍",
+		});
+		filterBtn.setAttr("aria-label", strings.filterPlaceholder);
+		filterBtn.setAttr("title", strings.filterPlaceholder);
+		this.onClickLP(filterBtn, () => {
+			state.showFilter = !state.showFilter;
+			if (!state.showFilter) state.filterQuery = "";
+			this.activeBlocks.set(el, state);
+			void this.renderInto(el);
+		});
+
+		// Focus mode (Top 3)
+		const focusBtn = actions.createEl("button", {
+			cls: focusMode ? "cockpit-sort-toggle is-focus" : "cockpit-sort-toggle",
+			text: strings.focusBtn,
+		});
+		focusBtn.setAttr("aria-label", strings.focusTip);
+		focusBtn.setAttr("title", strings.focusTip);
+		this.onClickLP(focusBtn, () => {
+			state.focusMode = !focusMode;
+			this.activeBlocks.set(el, state);
+			void this.renderInto(el);
+		});
+
+		// Sort toggle (Manual / Due date)
+		const sortBtn = actions.createEl("button", {
+			cls: sortMode === "due" ? "cockpit-sort-toggle is-due" : "cockpit-sort-toggle",
 			text: sortMode === "due" ? strings.sortDue : strings.sortManual,
 		});
 		sortBtn.setAttr("aria-label", strings.sortToggleTip);
@@ -353,54 +513,190 @@ export default class CockpitPlugin extends Plugin {
 			void this.renderInto(el);
 		});
 
+		// Refresh button
 		const btn = actions.createEl("button", { cls: "cockpit-refresh", text: "⟳" });
 		btn.setAttr("aria-label", strings.refresh);
 		btn.setAttr("title", strings.refresh);
 		this.onClickLP(btn, () => this.renderInto(el));
 
+		// Optional inline quick-add bar
+		if (state.showQuickAdd) {
+			const bar = root.createDiv({ cls: "cockpit-bar" });
+			const input = bar.createEl("input", {
+				cls: "cockpit-input",
+				type: "text",
+				placeholder: strings.quickAddPlaceholder,
+			});
+			const dueSel = bar.createEl("select", { cls: "cockpit-select" });
+			dueSel.createEl("option", { value: "none", text: strings.quickAddDueNone });
+			dueSel.createEl("option", { value: "today", text: strings.quickAddDueToday });
+			dueSel.createEl("option", { value: "tomorrow", text: strings.quickAddDueTomorrow });
+			dueSel.value = state.quickAddDue ?? "none";
+			dueSel.addEventListener("change", () => {
+				state.quickAddDue = dueSel.value as "none" | "today" | "tomorrow";
+			});
+
+			const submit = async () => {
+				const ok = await this.appendQuickTask(
+					input.value,
+					(dueSel.value as "none" | "today" | "tomorrow") || "none",
+					blockOpts,
+					state.sourcePath
+				);
+				if (ok) {
+					input.value = "";
+					void this.renderInto(el);
+				}
+			};
+
+			const stopEvt = (e: Event) => e.stopPropagation();
+			input.addEventListener("mousedown", stopEvt);
+			input.addEventListener("click", stopEvt);
+			dueSel.addEventListener("mousedown", stopEvt);
+			dueSel.addEventListener("click", stopEvt);
+			input.addEventListener("keydown", (e) => {
+				e.stopPropagation();
+				if (e.key === "Enter") {
+					e.preventDefault();
+					void submit();
+				}
+			});
+
+			const goBtn = bar.createEl("button", { cls: "cockpit-bar-btn", text: "↵" });
+			this.onClickLP(goBtn, submit);
+		}
+
+		// Optional inline instant filter bar
+		if (state.showFilter || state.filterQuery) {
+			const bar = root.createDiv({ cls: "cockpit-bar" });
+			const fInput = bar.createEl("input", {
+				cls: "cockpit-input",
+				type: "text",
+				placeholder: strings.filterPlaceholder,
+				value: state.filterQuery ?? "",
+			});
+			const stopEvt = (e: Event) => e.stopPropagation();
+			fInput.addEventListener("mousedown", stopEvt);
+			fInput.addEventListener("click", stopEvt);
+			fInput.addEventListener("keydown", stopEvt);
+			fInput.addEventListener("input", () => {
+				state.filterQuery = fInput.value;
+				this.activeBlocks.set(el, state);
+				void this.renderTaskListOnly(body, el, blockOpts, sortMode, upcomingDays, laterTag, focusMode, state.filterQuery, strings, comp);
+			});
+		}
+
 		const body = root.createDiv({ cls: "cockpit-body" });
 		body.setText(strings.loading);
 
+		await this.renderTaskListOnly(
+			body,
+			el,
+			blockOpts,
+			sortMode,
+			upcomingDays,
+			laterTag,
+			focusMode,
+			state.filterQuery ?? "",
+			strings,
+			comp
+		);
+	}
+
+	private async renderTaskListOnly(
+		body: HTMLElement,
+		el: HTMLElement,
+		blockOpts: BlockOptions,
+		sortMode: SortMode,
+		upcomingDays: number,
+		laterTag: string,
+		focusMode: boolean,
+		filterQuery: string,
+		strings: UiStrings,
+		comp: Component
+	) {
 		try {
-			const tasks = await this.collectTasks(blockOpts);
+			const allTasks = await this.collectTasks(blockOpts);
 			try {
 				await this.applyIdWrites();
 			} catch (e) {
 				console.error("Tasks Cockpit — ID write failed:", e);
 			}
 
+			const filtered = filterQuery.trim()
+				? allTasks.filter((t) => matchesSearchFilter(t.raw, t.file.basename, filterQuery))
+				: allTasks;
+
+			const taskMap = new Map(filtered.map((t) => [t.id, t]));
 			body.empty();
 			const rerender = () => {
 				void this.renderInto(el);
 			};
-			const cat = categorizeTasks(tasks, upcomingDays);
-			await this.renderSection(
-				body,
-				strings.secInProgress,
-				sortTasks(cat.inProgress, this.order, sortMode),
-				rerender,
-				comp,
-				sortMode,
-				strings
-			);
-			await this.renderSection(
-				body,
-				strings.secUpcoming,
-				sortTasks(cat.upcoming, this.order, sortMode),
-				rerender,
-				comp,
-				sortMode,
-				strings
-			);
-			await this.renderSection(
-				body,
-				strings.secLater,
-				sortTasks(cat.later, this.order, sortMode),
-				rerender,
-				comp,
-				sortMode,
-				strings
-			);
+
+			const cat = categorizeTasks(filtered, upcomingDays);
+
+			if (focusMode) {
+				body.createDiv({ cls: "cockpit-focus-banner", text: strings.focusBanner });
+				const top3 = sortTasks(cat.inProgress, this.order, sortMode).slice(0, 3);
+				await this.renderSection(
+					body,
+					"inProgress",
+					strings.secInProgress,
+					top3,
+					rerender,
+					comp,
+					sortMode,
+					strings,
+					taskMap,
+					laterTag,
+					upcomingDays,
+					false
+				);
+			} else {
+				await this.renderSection(
+					body,
+					"inProgress",
+					strings.secInProgress,
+					sortTasks(cat.inProgress, this.order, sortMode),
+					rerender,
+					comp,
+					sortMode,
+					strings,
+					taskMap,
+					laterTag,
+					upcomingDays,
+					true
+				);
+				await this.renderSection(
+					body,
+					"upcoming",
+					strings.secUpcoming,
+					sortTasks(cat.upcoming, this.order, sortMode),
+					rerender,
+					comp,
+					sortMode,
+					strings,
+					taskMap,
+					laterTag,
+					upcomingDays,
+					true
+				);
+				await this.renderSection(
+					body,
+					"later",
+					strings.secLater,
+					sortTasks(cat.later, this.order, sortMode),
+					rerender,
+					comp,
+					sortMode,
+					strings,
+					taskMap,
+					laterTag,
+					upcomingDays,
+					true
+				);
+			}
+
 			this.lastRenderDay = this.todayStr();
 		} catch (e) {
 			body.empty();
@@ -411,22 +707,44 @@ export default class CockpitPlugin extends Plugin {
 
 	private async renderSection(
 		root: HTMLElement,
+		horizonKey: HorizonKey,
 		title: string,
 		tasks: CockpitTask[],
 		rerender: () => void,
 		comp: Component,
 		sortMode: SortMode,
-		strings: UiStrings
+		strings: UiStrings,
+		taskMap: Map<string, CockpitTask>,
+		laterTag: string,
+		upcomingDays: number,
+		allowCollapse: boolean
 	) {
+		const isCollapsed = allowCollapse && Boolean(this.settings.collapsedSections[horizonKey]);
 		const sec = root.createDiv({ cls: "cockpit-section" });
-		sec.createDiv({ cls: "cockpit-section-title", text: `${title} (${tasks.length})` });
+
+		const titleEl = sec.createDiv({
+			cls: allowCollapse ? "cockpit-section-title is-collapsible" : "cockpit-section-title",
+			text: `${allowCollapse ? (isCollapsed ? "▸ " : "▾ ") : ""}${title} (${tasks.length})`,
+		});
+		if (allowCollapse) {
+			this.onClickLP(titleEl, async () => {
+				this.settings.collapsedSections[horizonKey] = !isCollapsed;
+				await this.saveState();
+				rerender();
+			});
+		}
+
+		if (isCollapsed) return;
+
+		const ul = sec.createEl("ul", {
+			cls: tasks.length ? "cockpit-list" : "cockpit-list is-empty",
+		});
+		ul.dataset.horizon = horizonKey;
 
 		if (!tasks.length) {
 			sec.createDiv({ cls: "cockpit-empty", text: "—" });
-			return;
 		}
 
-		const ul = sec.createEl("ul", { cls: "cockpit-list" });
 		for (const t of tasks) {
 			const li = ul.createEl("li", { cls: "cockpit-task" });
 			li.dataset.id = t.id;
@@ -439,9 +757,10 @@ export default class CockpitPlugin extends Plugin {
 				"aria-label",
 				sortMode === "due" ? strings.dragDisabledTip : strings.dragLabel
 			);
-			if (sortMode === "due") {
-				grip.setAttr("title", strings.dragDisabledTip);
-			}
+			grip.setAttr(
+				"title",
+				sortMode === "due" ? strings.dragDisabledTip : strings.dragLabel
+			);
 
 			const box = li.createSpan({ cls: "cockpit-box", text: "▢" });
 			box.setAttr("aria-label", strings.markDone);
@@ -450,6 +769,15 @@ export default class CockpitPlugin extends Plugin {
 				await this.completeTask(t);
 				rerender();
 			});
+
+			// Clickable priority badge (🔺 ⏫ 🔼 🔽 or subtle trigger on hover)
+			const prio = li.createSpan({
+				cls: t.priority ? "cockpit-prio" : "cockpit-prio is-empty",
+				text: t.priority || "◦",
+			});
+			prio.setAttr("aria-label", strings.priorityTip);
+			prio.setAttr("title", strings.priorityTip);
+			this.onClickLP(prio, (evt) => this.openPriorityMenu(evt, t, strings, rerender));
 
 			const txt = li.createSpan({ cls: "cockpit-text" });
 			await MarkdownRenderer.render(
@@ -461,13 +789,19 @@ export default class CockpitPlugin extends Plugin {
 			);
 
 			if (/🔁/.test(t.raw)) li.createSpan({ cls: "cockpit-recur", text: "🔁" });
+
 			const dueCls =
 				t.diff !== null && t.diff < 0
 					? "cockpit-due is-overdue"
 					: t.diff === 0
 						? "cockpit-due is-today"
 						: "cockpit-due";
-			li.createSpan({ cls: dueCls, text: formatDueLabel(t.diff, strings) });
+			const dueEl = li.createSpan({ cls: dueCls, text: formatDueLabel(t.diff, strings) });
+			dueEl.setAttr("aria-label", strings.rescheduleTip);
+			dueEl.setAttr("title", strings.rescheduleTip);
+			this.onClickLP(dueEl, (evt) =>
+				this.openDueMenu(evt, t, laterTag, upcomingDays, strings, rerender)
+			);
 
 			const src = li.createEl("a", { cls: "cockpit-src", text: "↗" });
 			src.setAttr("aria-label", t.file.basename);
@@ -477,17 +811,118 @@ export default class CockpitPlugin extends Plugin {
 
 		if (sortMode === "manual") {
 			Sortable.create(ul, {
+				group: "cockpit-horizons",
 				handle: ".cockpit-grip",
 				animation: 150,
 				ghostClass: "cockpit-ghost",
-				onEnd: () => {
-					void this.persistOrder(root);
+				onEnd: async (evt) => {
+					await this.persistOrder(root);
+					if (evt.from !== evt.to) {
+						const movedId = evt.item.dataset.id;
+						const targetHorizon = evt.to.dataset.horizon as HorizonKey | undefined;
+						const movedTask = movedId ? taskMap.get(movedId) : undefined;
+						if (movedTask && targetHorizon) {
+							const now = new Date();
+							const todayYmd = formatDateYmd(now);
+							const tomorrowYmd = addDaysYmd(now, 1);
+							const beyondYmd = addDaysYmd(now, upcomingDays + 1);
+							await this.mutateTaskLine(movedTask, (line) =>
+								applyHorizonMove(
+									line,
+									targetHorizon,
+									movedTask.diff,
+									laterTag,
+									todayYmd,
+									tomorrowYmd,
+									beyondYmd
+								)
+							);
+							rerender();
+						}
+					}
 				},
 			});
 		}
 	}
 
-	/** Rebuilds global manual order from currently displayed tasks while preserving IDs from other blocks. */
+	private openDueMenu(
+		evt: MouseEvent,
+		t: CockpitTask,
+		laterTag: string,
+		upcomingDays: number,
+		strings: UiStrings,
+		rerender: () => void
+	) {
+		const menu = new Menu();
+		const now = new Date();
+		const setDate = async (ymd: string | null) => {
+			await this.mutateTaskLine(t, (line) => {
+				let out = updateTaskLaterTag(line, laterTag, false);
+				out = updateTaskDueDate(out, ymd);
+				return out;
+			});
+			rerender();
+		};
+
+		menu.addItem((item) =>
+			item.setTitle(strings.menuToday).onClick(() => void setDate(formatDateYmd(now)))
+		);
+		menu.addItem((item) =>
+			item.setTitle(strings.menuTomorrow).onClick(() => void setDate(addDaysYmd(now, 1)))
+		);
+		menu.addItem((item) =>
+			item.setTitle(strings.menuNextWeek).onClick(() => void setDate(addDaysYmd(now, 7)))
+		);
+		menu.addSeparator();
+		menu.addItem((item) =>
+			item.setTitle(strings.menuMoveLater).onClick(async () => {
+				await this.mutateTaskLine(t, (line) =>
+					applyHorizonMove(
+						line,
+						"later",
+						t.diff,
+						laterTag,
+						formatDateYmd(now),
+						addDaysYmd(now, 1),
+						addDaysYmd(now, upcomingDays + 1)
+					)
+				);
+				rerender();
+			})
+		);
+		if (t.due) {
+			menu.addItem((item) =>
+				item.setTitle(strings.menuClearDate).onClick(() => void setDate(null))
+			);
+		}
+		menu.showAtMouseEvent(evt);
+	}
+
+	private openPriorityMenu(
+		evt: MouseEvent,
+		t: CockpitTask,
+		strings: UiStrings,
+		rerender: () => void
+	) {
+		const menu = new Menu();
+		const choices: Array<[PriorityEmoji, string]> = [
+			["🔺", strings.priorityHighest],
+			["⏫", strings.priorityHigh],
+			["🔼", strings.priorityMedium],
+			["🔽", strings.priorityLow],
+			["", strings.priorityNone],
+		];
+		for (const [emoji, label] of choices) {
+			menu.addItem((item) =>
+				item.setTitle(label).onClick(async () => {
+					await this.mutateTaskLine(t, (line) => updateTaskPriority(line, emoji));
+					rerender();
+				})
+			);
+		}
+		menu.showAtMouseEvent(evt);
+	}
+
 	private async persistOrder(root: HTMLElement) {
 		const visibleIds: string[] = [];
 		root.querySelectorAll<HTMLElement>(".cockpit-task").forEach((li) => {
@@ -503,7 +938,6 @@ export default class CockpitPlugin extends Plugin {
 		void this.app.workspace.getLeaf(false).openFile(t.file, { eState: { line: t.line } });
 	}
 
-	/** Reliable clicks inside a Live Preview code block (prevents CodeMirror focusing the fence). */
 	private onClickLP(el: HTMLElement, handler: (e: MouseEvent) => unknown) {
 		el.addEventListener("mousedown", (e) => {
 			e.preventDefault();
@@ -516,7 +950,6 @@ export default class CockpitPlugin extends Plugin {
 		});
 	}
 
-	/** Ticks the task in its source note (delegating recurrence rollover to Tasks plugin if installed). */
 	private async completeTask(t: CockpitTask) {
 		const tasksApi = getTasksApi(this.app);
 		await this.app.vault.process(t.file, (data) => {
@@ -542,6 +975,75 @@ export default class CockpitPlugin extends Plugin {
 			return lines.join("\n");
 		});
 		this.selfWriteAt = Date.now();
+	}
+}
+
+// ── What's New Modal ─────────────────────────────────────────────────────────
+class ReleaseNotesModal extends Modal {
+	constructor(app: App, private plugin: CockpitPlugin) {
+		super(app);
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("cockpit-whatsnew-modal");
+
+		const s = this.plugin.getStrings();
+		const lang = this.plugin.getLang();
+		const ver = this.plugin.manifest.version;
+		const note = getReleaseNoteForVersion(ver, lang);
+
+		contentEl.createEl("h2", { text: s.modalWhatsNewTitle(ver) });
+
+		if (note) {
+			contentEl.createEl("h3", { text: s.modalBenefitsHeading });
+			const benUl = contentEl.createEl("ul");
+			for (const line of note.benefits) benUl.createEl("li", { text: line });
+
+			contentEl.createEl("h3", { text: s.modalHowToHeading });
+			const howOl = contentEl.createEl("ol");
+			for (const line of note.howTo) howOl.createEl("li", { text: line });
+
+			contentEl.createEl("h3", { text: s.modalSummaryHeading });
+			const sumUl = contentEl.createEl("ul");
+			for (const line of note.summary) sumUl.createEl("li", { text: line });
+		}
+
+		new Setting(contentEl).setName(s.modalShowAfterUpdates).addToggle((t) =>
+			t.setValue(this.plugin.settings.showReleaseNotes).onChange(async (v) => {
+				this.plugin.settings.showReleaseNotes = v;
+				await this.plugin.saveState();
+			})
+		);
+
+		const footer = contentEl.createDiv({ cls: "cockpit-whatsnew-footer" });
+		const links = footer.createDiv({ cls: "cockpit-whatsnew-links" });
+		const gh = links.createEl("a", {
+			text: s.modalFeedbackLink,
+			href: "https://github.com/DevidCode/obsidian-tasks-cockpit/issues",
+		});
+		gh.target = "_blank";
+		gh.rel = "noopener noreferrer";
+
+		links.createSpan({ text: " · " });
+
+		const kofi = links.createEl("a", {
+			text: s.modalSupportLink,
+			href: "https://ko-fi.com/devidcode",
+		});
+		kofi.target = "_blank";
+		kofi.rel = "noopener noreferrer";
+
+		const closeBtn = footer.createEl("button", {
+			text: s.modalCloseBtn,
+			cls: "mod-cta",
+		});
+		closeBtn.addEventListener("click", () => this.close());
+	}
+
+	onClose() {
+		this.contentEl.empty();
 	}
 }
 
@@ -595,10 +1097,26 @@ class CockpitSettingTab extends PluginSettingTab {
 			.setName(s.setTagsName)
 			.setDesc(s.setTagsDesc)
 			.addText((t) =>
-				t.setValue(this.plugin.settings.aggregateTags).onChange(async (v) => {
-					this.plugin.settings.aggregateTags = v.trim();
-					await this.plugin.saveState();
-				})
+				t
+					.setPlaceholder("#todo or * for all tasks")
+					.setValue(this.plugin.settings.aggregateTags)
+					.onChange(async (v) => {
+						this.plugin.settings.aggregateTags = v.trim();
+						await this.plugin.saveState();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(s.setIncludeFoldersName)
+			.setDesc(s.setIncludeFoldersDesc)
+			.addText((t) =>
+				t
+					.setPlaceholder("Projects, Work")
+					.setValue(this.plugin.settings.includeFolders)
+					.onChange(async (v) => {
+						this.plugin.settings.includeFolders = v.trim();
+						await this.plugin.saveState();
+					})
 			);
 
 		new Setting(containerEl)
@@ -640,6 +1158,29 @@ class CockpitSettingTab extends PluginSettingTab {
 			.addText((t) =>
 				t.setValue(this.plugin.settings.cockpitNotePath).onChange(async (v) => {
 					this.plugin.settings.cockpitNotePath = v.trim();
+					await this.plugin.saveState();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName(s.setQuickAddPathName)
+			.setDesc(s.setQuickAddPathDesc)
+			.addText((t) =>
+				t
+					.setPlaceholder("Inbox/Tasks.md")
+					.setValue(this.plugin.settings.quickAddNotePath)
+					.onChange(async (v) => {
+						this.plugin.settings.quickAddNotePath = v.trim();
+						await this.plugin.saveState();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(s.setShowReleaseNotesName)
+			.setDesc(s.setShowReleaseNotesDesc)
+			.addToggle((t) =>
+				t.setValue(this.plugin.settings.showReleaseNotes).onChange(async (v) => {
+					this.plugin.settings.showReleaseNotes = v;
 					await this.plugin.saveState();
 				})
 			);
