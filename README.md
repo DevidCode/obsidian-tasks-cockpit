@@ -8,6 +8,8 @@ Tasks Cockpit gathers open tasks from across your whole vault (by tag, by folder
 
 ![Tasks Cockpit: Manual drag-and-drop mode vs Due-date sort mode](docs/demo-cockpit.png)
 
+**Full HD video walkthrough (1 min 28 s):** [Watch on YouTube (English)](https://youtu.be/07jXs53-v3Y) · [Regarder sur YouTube (Français)](https://youtu.be/WV_zYRhfvBs)
+
 ## Why
 
 Query-based task views (Tasks, Dataview) auto-aggregate but are **read-only** in order. Kanban boards let you drag cards but **don't** auto-fill from your vault. Tasks Cockpit gives you **both** — plus live cross-horizon rescheduling, 1-click dates & priorities, quick-add capture, and Focus mode.
@@ -88,6 +90,8 @@ This `🆔 tlc-…` is hidden in the cockpit view and written **once** per task.
 > 🇬🇧 La version anglaise est **en haut** de ce fichier → [go to English version](#tasks-cockpit)
 
 Une liste unique et **réordonnable à la main** de toutes les tâches de ton coffre (vault) — ton **poste de pilotage quotidien**.
+
+**Vidéo de présentation Full HD (1 min 20 s) :** [Regarder sur YouTube (Français)](https://youtu.be/WV_zYRhfvBs) · [Watch on YouTube (English)](https://youtu.be/07jXs53-v3Y)
 
 ## Fonctionnalités clés
 
