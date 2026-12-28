@@ -62,7 +62,7 @@ export function getReleaseNoteForVersion(
 	version: string,
 	lang: ResolvedLanguage
 ): ReleaseNoteContent | null {
-	const entry = LATEST_RELEASE_NOTES[version];
+	const entry = LATEST_RELEASE_NOTES[version] ?? Object.values(LATEST_RELEASE_NOTES)[0];
 	if (!entry) return null;
 	return lang === "fr" ? entry.fr : entry.en;
 }
