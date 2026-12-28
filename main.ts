@@ -10,7 +10,9 @@ import {
 	Plugin,
 	PluginSettingTab,
 	Setting,
+	SettingDefinitionItem,
 	TFile,
+	getLanguage,
 	normalizePath,
 } from "obsidian";
 import Sortable from "sortablejs";
@@ -115,9 +117,9 @@ function getTasksApi(app: App): TasksApi | undefined {
 
 function getObsidianLocale(): string {
 	try {
-		return window.localStorage.getItem("language") ?? navigator.language ?? "en";
+		return getLanguage() || navigator.language || "en";
 	} catch {
-		return "en";
+		return navigator.language || "en";
 	}
 }
 
@@ -815,31 +817,33 @@ export default class CockpitPlugin extends Plugin {
 				handle: ".cockpit-grip",
 				animation: 150,
 				ghostClass: "cockpit-ghost",
-				onEnd: async (evt) => {
-					await this.persistOrder(root);
-					if (evt.from !== evt.to) {
-						const movedId = evt.item.dataset.id;
-						const targetHorizon = evt.to.dataset.horizon as HorizonKey | undefined;
-						const movedTask = movedId ? taskMap.get(movedId) : undefined;
-						if (movedTask && targetHorizon) {
-							const now = new Date();
-							const todayYmd = formatDateYmd(now);
-							const tomorrowYmd = addDaysYmd(now, 1);
-							const beyondYmd = addDaysYmd(now, upcomingDays + 1);
-							await this.mutateTaskLine(movedTask, (line) =>
-								applyHorizonMove(
-									line,
-									targetHorizon,
-									movedTask.diff,
-									laterTag,
-									todayYmd,
-									tomorrowYmd,
-									beyondYmd
-								)
-							);
-							rerender();
+				onEnd: (evt) => {
+					void (async () => {
+						await this.persistOrder(root);
+						if (evt.from !== evt.to) {
+							const movedId = evt.item.dataset.id;
+							const targetHorizon = evt.to.dataset.horizon as HorizonKey | undefined;
+							const movedTask = movedId ? taskMap.get(movedId) : undefined;
+							if (movedTask && targetHorizon) {
+								const now = new Date();
+								const todayYmd = formatDateYmd(now);
+								const tomorrowYmd = addDaysYmd(now, 1);
+								const beyondYmd = addDaysYmd(now, upcomingDays + 1);
+								await this.mutateTaskLine(movedTask, (line) =>
+									applyHorizonMove(
+										line,
+										targetHorizon,
+										movedTask.diff,
+										laterTag,
+										todayYmd,
+										tomorrowYmd,
+										beyondYmd
+									)
+								);
+								rerender();
+							}
 						}
-					}
+					})();
 				},
 			});
 		}
@@ -1071,7 +1075,123 @@ class CockpitSettingTab extends PluginSettingTab {
 		this.plugin = plugin;
 	}
 
+	getControlValue(key: string): unknown {
+		return this.plugin.settings[key as keyof CockpitSettings];
+	}
+
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		const trimmedKeys = new Set([
+			"aggregateTags",
+			"includeFolders",
+			"laterTag",
+			"excludeFolders",
+			"cockpitNotePath",
+			"quickAddNotePath",
+		]);
+		const nextVal = trimmedKeys.has(key) ? String(value ?? "").trim() : value;
+		(this.plugin.settings as unknown as Record<string, unknown>)[key] = nextVal;
+		await this.plugin.saveState();
+		if (key === "language" || key === "defaultSortMode") {
+			this.plugin.refreshAll();
+		}
+		if (key === "language") {
+			this.update();
+		}
+	}
+
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		const s = this.plugin.getStrings();
+		return [
+			{
+				name: s.setLanguageName,
+				desc: s.setLanguageDesc,
+				control: {
+					type: "dropdown",
+					key: "language",
+					options: {
+						auto: "Auto (Obsidian)",
+						en: "English",
+						fr: "Français",
+					},
+				},
+			},
+			{
+				name: s.setDefaultSortName,
+				desc: s.setDefaultSortDesc,
+				control: {
+					type: "dropdown",
+					key: "defaultSortMode",
+					options: {
+						manual: s.sortManual,
+						due: s.sortDue,
+					},
+				},
+			},
+			{
+				name: s.setTagsName,
+				desc: s.setTagsDesc,
+				control: {
+					type: "text",
+					key: "aggregateTags",
+					placeholder: "#todo or * for all tasks",
+				},
+			},
+			{
+				name: s.setIncludeFoldersName,
+				desc: s.setIncludeFoldersDesc,
+				control: {
+					type: "text",
+					key: "includeFolders",
+					placeholder: "Projects, Work",
+				},
+			},
+			{
+				name: s.setUpcomingName,
+				desc: s.setUpcomingDesc,
+				control: {
+					type: "number",
+					key: "upcomingDays",
+					min: 1,
+					defaultValue: DEFAULT_SETTINGS.upcomingDays,
+				},
+			},
+			{
+				name: s.setLaterName,
+				desc: s.setLaterDesc,
+				control: { type: "text", key: "laterTag" },
+			},
+			{
+				name: s.setExcludeName,
+				desc: s.setExcludeDesc,
+				control: { type: "text", key: "excludeFolders" },
+			},
+			{
+				name: s.setPathName,
+				desc: s.setPathDesc,
+				control: { type: "text", key: "cockpitNotePath" },
+			},
+			{
+				name: s.setQuickAddPathName,
+				desc: s.setQuickAddPathDesc,
+				control: {
+					type: "text",
+					key: "quickAddNotePath",
+					placeholder: "Inbox/Tasks.md",
+				},
+			},
+			{
+				name: s.setShowReleaseNotesName,
+				desc: s.setShowReleaseNotesDesc,
+				control: { type: "toggle", key: "showReleaseNotes" },
+			},
+		];
+	}
+
 	display(): void {
+		this.renderLegacy();
+	}
+
+	private renderLegacy(): void {
 		const { containerEl } = this;
 		containerEl.empty();
 		const s = this.plugin.getStrings();
@@ -1089,7 +1209,7 @@ class CockpitSettingTab extends PluginSettingTab {
 						this.plugin.settings.language = v as UiLanguage;
 						await this.plugin.saveState();
 						this.plugin.refreshAll();
-						this.display();
+						this.renderLegacy();
 					})
 			);
 
