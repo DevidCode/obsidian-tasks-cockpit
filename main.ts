@@ -996,6 +996,38 @@ class ReleaseNotesModal extends Modal {
 
 		contentEl.createEl("h2", { text: s.modalWhatsNewTitle(ver) });
 
+		const support = contentEl.createDiv({ cls: "cockpit-whatsnew-support" });
+		support.createEl("p", {
+			cls: "cockpit-whatsnew-support-text",
+			text: lang === "fr"
+				? "Ce plugin est gratuit et open source. S'il vous fait gagner du temps, vous pouvez soutenir son développement :"
+				: "This plugin is free and open source. If it saves you time, you can support development:",
+		});
+		const actions = support.createDiv({ cls: "cockpit-whatsnew-support-actions" });
+		const kofi = actions.createEl("a", {
+			text: s.modalSupportLink,
+			cls: "cockpit-whatsnew-kofi-btn",
+			href: "https://ko-fi.com/devidcode",
+		});
+		kofi.target = "_blank";
+		kofi.rel = "noopener noreferrer";
+
+		const yt = actions.createEl("a", {
+			text: "YouTube @DevidCode",
+			cls: "cockpit-whatsnew-secondary-link",
+			href: "https://www.youtube.com/@DevidCode",
+		});
+		yt.target = "_blank";
+		yt.rel = "noopener noreferrer";
+
+		const gh = actions.createEl("a", {
+			text: s.modalFeedbackLink,
+			cls: "cockpit-whatsnew-secondary-link",
+			href: "https://github.com/DevidCode/obsidian-tasks-cockpit/issues",
+		});
+		gh.target = "_blank";
+		gh.rel = "noopener noreferrer";
+
 		if (note) {
 			contentEl.createEl("h3", { text: s.modalBenefitsHeading });
 			const benUl = contentEl.createEl("ul");
@@ -1018,23 +1050,6 @@ class ReleaseNotesModal extends Modal {
 		);
 
 		const footer = contentEl.createDiv({ cls: "cockpit-whatsnew-footer" });
-		const links = footer.createDiv({ cls: "cockpit-whatsnew-links" });
-		const gh = links.createEl("a", {
-			text: s.modalFeedbackLink,
-			href: "https://github.com/DevidCode/obsidian-tasks-cockpit/issues",
-		});
-		gh.target = "_blank";
-		gh.rel = "noopener noreferrer";
-
-		links.createSpan({ text: " · " });
-
-		const kofi = links.createEl("a", {
-			text: s.modalSupportLink,
-			href: "https://ko-fi.com/devidcode",
-		});
-		kofi.target = "_blank";
-		kofi.rel = "noopener noreferrer";
-
 		const closeBtn = footer.createEl("button", {
 			text: s.modalCloseBtn,
 			cls: "mod-cta",
