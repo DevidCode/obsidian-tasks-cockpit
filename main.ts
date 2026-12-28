@@ -14,6 +14,7 @@ import {
 	TFile,
 	getLanguage,
 	normalizePath,
+	requireApiVersion,
 } from "obsidian";
 import Sortable from "sortablejs";
 import {
@@ -117,7 +118,10 @@ function getTasksApi(app: App): TasksApi | undefined {
 
 function getObsidianLocale(): string {
 	try {
-		return getLanguage() || navigator.language || "en";
+		if (requireApiVersion("1.8.7")) {
+			return getLanguage() || navigator.language || "en";
+		}
+		return navigator.language || "en";
 	} catch {
 		return navigator.language || "en";
 	}
@@ -1088,14 +1092,18 @@ class CockpitSettingTab extends PluginSettingTab {
 			"cockpitNotePath",
 			"quickAddNotePath",
 		]);
-		const nextVal = trimmedKeys.has(key) ? String(value ?? "").trim() : value;
+		const nextVal = trimmedKeys.has(key)
+			? (typeof value === "string" ? value.trim() : "")
+			: value;
 		(this.plugin.settings as unknown as Record<string, unknown>)[key] = nextVal;
 		await this.plugin.saveState();
 		if (key === "language" || key === "defaultSortMode") {
 			this.plugin.refreshAll();
 		}
 		if (key === "language") {
-			this.update();
+			if (requireApiVersion("1.13.0")) {
+				this.update();
+			}
 		}
 	}
 
